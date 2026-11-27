@@ -7,7 +7,7 @@ ACME_DIR=/var/www/letsencrypt
 SITE=/etc/nginx/sites-available/site.conf
 
 [[ -s /root/.ssh/authorized_keys ]] || { echo "Нет /root/.ssh/authorized_keys — вход по паролю будет отключён."; exit 1; }
-read -rp "Домен: " DOMAIN
+[[ -n ${DOMAIN:-} ]] || read -rp "Домен: " DOMAIN
 
 INSTALL_LOG=$(mktemp "${TMPDIR:-/tmp}/exit-install.XXXXXXXX")
 exec 3>&1 4>&2
@@ -69,14 +69,14 @@ sysctl --system >/dev/null
 # после включения v6 приходит не сразу.
 V6_ADDR=""
 for _ in 1 2 3 4 5; do
-  if ip -6 addr show scope global | grep -q inet6 && ip -6 route show default | grep -q .; then
+  if ip -6 addr show scope global | grep inet6 >/dev/null && ip -6 route show default | grep . >/dev/null; then
     V6_ADDR=$(curl -6fsS -m 5 https://api6.ipify.org 2>/dev/null) && break
   fi
   sleep 2
 done
 HAS_V6=0; [[ -n "$V6_ADDR" ]] && HAS_V6=1
 if [[ $HAS_V6 == 1 ]]; then V6_STATUS="есть, $V6_ADDR"
-elif ip -6 addr show scope global | grep -q inet6; then V6_STATUS="адрес есть, но наружу не ходит — считаю, что нет"
+elif ip -6 addr show scope global | grep inet6 >/dev/null; then V6_STATUS="адрес есть, но наружу не ходит — считаю, что нет"
 else V6_STATUS="нет"; fi
 # Let's Encrypt предпочитает AAAA: при AAAA-записи на ноде без v6 certbot не пройдёт
 if [[ $HAS_V6 == 0 ]] && python3 -c 'import socket,sys; socket.getaddrinfo(sys.argv[1], 80, socket.AF_INET6)' "$DOMAIN" 2>/dev/null; then
@@ -193,7 +193,7 @@ systemctl restart xray
 step "Настройка SSH и защиты"
 # SSH: drop-in с 00-, т.к. в sshd побеждает первое значение, а 50-cloud-init.conf
 # включает пароль. Port накапливается — из основного конфига его убираем.
-SSH_PORT=$(shuf -i 20000-60000 -n 1)
+SSH_PORT=$(shuf -i 20000-39999 -n 1)
 sed -i '/^\s*#\?\s*Port\s/d' /etc/ssh/sshd_config
 printf 'Port %s\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nPermitRootLogin prohibit-password\n' \
   "$SSH_PORT" > /etc/ssh/sshd_config.d/00-hardening.conf
