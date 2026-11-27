@@ -9,8 +9,8 @@ ACME_DIR=/var/www/letsencrypt
 SITE=/etc/nginx/sites-available/site.conf
 
 [[ -s /root/.ssh/authorized_keys ]] || { echo "Нет /root/.ssh/authorized_keys — вход по паролю будет отключён."; exit 1; }
-read -rp "Домен: " DOMAIN
-read -rp "Ссылка: " EXIT_LINK
+[[ -n ${DOMAIN:-} ]] || read -rp "Домен: " DOMAIN
+[[ -n ${EXIT_LINK:-} ]] || read -rp "Ссылка: " EXIT_LINK
 
 INSTALL_LOG=$(mktemp "${TMPDIR:-/tmp}/entry-install.XXXXXXXX")
 exec 3>&1 4>&2
@@ -72,14 +72,14 @@ sysctl --system >/dev/null
 # после включения v6 приходит не сразу.
 V6_ADDR=""
 for _ in 1 2 3 4 5; do
-  if ip -6 addr show scope global | grep -q inet6 && ip -6 route show default | grep -q .; then
+  if ip -6 addr show scope global | grep inet6 >/dev/null && ip -6 route show default | grep . >/dev/null; then
     V6_ADDR=$(curl -6fsS -m 5 https://api6.ipify.org 2>/dev/null) && break
   fi
   sleep 2
 done
 HAS_V6=0; [[ -n "$V6_ADDR" ]] && HAS_V6=1
 if [[ $HAS_V6 == 1 ]]; then V6_STATUS="есть, $V6_ADDR"
-elif ip -6 addr show scope global | grep -q inet6; then V6_STATUS="адрес есть, но наружу не ходит — считаю, что нет"
+elif ip -6 addr show scope global | grep inet6 >/dev/null; then V6_STATUS="адрес есть, но наружу не ходит — считаю, что нет"
 else V6_STATUS="нет"; fi
 # Let's Encrypt предпочитает AAAA: при AAAA-записи на ноде без v6 certbot не пройдёт
 if [[ $HAS_V6 == 0 ]] && python3 -c 'import socket,sys; socket.getaddrinfo(sys.argv[1], 80, socket.AF_INET6)' "$DOMAIN" 2>/dev/null; then
@@ -92,8 +92,10 @@ eval "$(python3 -c '
 import sys
 from urllib.parse import urlparse, parse_qs
 u = urlparse(sys.argv[1]); q = {k: v[0] for k, v in parse_qs(u.query).items()}
-print("EXIT_UUID=%s EXIT_HOST=%s EXIT_PORT=%s EXIT_SNI=%s EXIT_PBK=%s EXIT_SID=%s" % (
-    u.username, u.hostname, u.port or 443, q["sni"], q["pbk"], q.get("sid", "")))
+import shlex
+assert u.scheme == "vless" and u.username and u.hostname and q.get("security") == "reality", "bad link"
+v = dict(EXIT_UUID=u.username, EXIT_HOST=u.hostname, EXIT_PORT=u.port or 443, EXIT_SNI=q["sni"], EXIT_PBK=q["pbk"], EXIT_SID=q.get("sid", ""))
+print(" ".join("%s=%s" % (k, shlex.quote(str(x))) for k, x in v.items()))
 ' "$EXIT_LINK")"
 
 # --- сертификат (webroot: nginx при продлении не гасится) ---
@@ -251,7 +253,7 @@ for i in $(seq 20); do
   # в мёртвые пишем только когда нашёлся живой порт — иначе это лежит сама Варшава
   for b in $bad; do echo "$b $(date +%F)" >> "$DEAD"; done
   jq --argjson p "$p" '(.outbounds[]|select(.tag=="to-exit").settings.vnext[0].port)=$p' "$CFG" > "$NEW" &&
-    xray run -test -config "$NEW" >/dev/null && mv "$NEW" "$CFG" && systemctl restart xray &&
+    xray run -test -config "$NEW" >/dev/null && chown --reference="$CFG" "$NEW" && chmod --reference="$CFG" "$NEW" && mv "$NEW" "$CFG" && systemctl restart xray &&
     { log "port $cur -> $p${1:+ ($1)}${bad:+, в мёртвые:$bad}"; exit 0; }
   rm -f "$NEW"; log "не удалось записать конфиг"; exit 1
 done
