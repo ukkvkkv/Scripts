@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# Выход цепочки: клиент → XHTTP/REALITY → entry → raw/REALITY+Vision → exit → интернет.
 set -Eeuo pipefail
 
 XRAY_VERSION=v26.3.27
@@ -8,6 +7,23 @@ SITE=/etc/nginx/sites-available/site.conf
 
 [[ -s /root/.ssh/authorized_keys ]] || { echo "Нет /root/.ssh/authorized_keys — вход по паролю будет отключён."; exit 1; }
 [[ -n ${DOMAIN:-} ]] || read -rp "Домен: " DOMAIN
+
+if [[ -z ${TRANSPORT:-} ]]; then
+  echo "1) xtls-rprx-vision"
+  echo "2) xhttp"
+  read -rp "Транспорт [1]: " TRANSPORT_CHOICE
+  case "$TRANSPORT_CHOICE" in
+    ""|1|vision|xtls-rprx-vision) TRANSPORT=vision ;;
+    2|xhttp) TRANSPORT=xhttp ;;
+    *) echo "Неизвестный транспорт: $TRANSPORT_CHOICE"; exit 1 ;;
+  esac
+else
+  case "$TRANSPORT" in
+    vision|xtls-rprx-vision) TRANSPORT=vision ;;
+    xhttp) ;;
+    *) echo "Неизвестный транспорт: $TRANSPORT"; exit 1 ;;
+  esac
+fi
 
 INSTALL_LOG=$(mktemp "${TMPDIR:-/tmp}/exit-install.XXXXXXXX")
 exec 3>&1 4>&2
@@ -58,15 +74,10 @@ apt-get update
 DEBIAN_FRONTEND=noninteractive apt-get install -y curl openssl certbot nginx fail2ban python3-systemd ufw
 sed -i -e 's#^\s*access_log .*#access_log off;#' -e 's#^\s*error_log .*#error_log /dev/null crit;#' /etc/nginx/nginx.conf
 
-# --- IPv6 ---
 step "Проверка сети"
-# Включаем до проверки: disable_ipv6=1 от прошлой установки прячет адрес.
 printf '%s\n' net.ipv6.conf.all.disable_ipv6=0 net.ipv6.conf.default.disable_ipv6=0 \
   net.core.default_qdisc=fq net.ipv4.tcp_congestion_control=bbr > /etc/sysctl.d/99-tunnel.conf
 sysctl --system >/dev/null
-# Рабочий v6 = глобальный адрес + дефолтный маршрут + реальный выход наружу. Одного
-# маршрута мало: без связности freedom ушёл бы в v6 и умер. Пара попыток — SLAAC
-# после включения v6 приходит не сразу.
 V6_ADDR=""
 for _ in 1 2 3 4 5; do
   if ip -6 addr show scope global | grep inet6 >/dev/null && ip -6 route show default | grep . >/dev/null; then
@@ -78,14 +89,12 @@ HAS_V6=0; [[ -n "$V6_ADDR" ]] && HAS_V6=1
 if [[ $HAS_V6 == 1 ]]; then V6_STATUS="есть, $V6_ADDR"
 elif ip -6 addr show scope global | grep inet6 >/dev/null; then V6_STATUS="адрес есть, но наружу не ходит — считаю, что нет"
 else V6_STATUS="нет"; fi
-# Let's Encrypt предпочитает AAAA: при AAAA-записи на ноде без v6 certbot не пройдёт
 if [[ $HAS_V6 == 0 ]] && python3 -c 'import socket,sys; socket.getaddrinfo(sys.argv[1], 80, socket.AF_INET6)' "$DOMAIN" 2>/dev/null; then
   finish_step "сбой"
   echo "У $DOMAIN есть AAAA-запись, а у ноды нет IPv6 — удали AAAA или почини v6." >&4; exit 1
 fi
 V6_LISTEN=""; [[ $HAS_V6 == 1 ]] && V6_LISTEN=$'\n    listen [::]:80;'
 
-# --- сертификат (webroot: nginx при продлении не гасится) ---
 step "Настройка nginx и TLS"
 rm -f /etc/nginx/sites-enabled/default
 mkdir -p "$ACME_DIR"
@@ -104,7 +113,6 @@ mkdir -p /etc/letsencrypt/renewal-hooks/deploy
 printf '#!/bin/sh\nsystemctl reload nginx\n' > /etc/letsencrypt/renewal-hooks/deploy/reload-nginx.sh
 chmod +x /etc/letsencrypt/renewal-hooks/deploy/reload-nginx.sh
 
-# target REALITY: свой домен с настоящим сертификатом и заглушкой, только на loopback
 mkdir -p /var/www/html
 cat > /var/www/html/index.html <<'EOF'
 <!doctype html>
@@ -125,7 +133,6 @@ server {
 EOF
 nginx -t && systemctl reload nginx
 
-# --- Xray ---
 step "Установка и настройка Xray"
 bash -c "$(curl -fsSL https://github.com/XTLS/Xray-install/raw/main/install-release.sh)" @ install --version "$XRAY_VERSION"
 UUID=$(xray uuid)
@@ -134,10 +141,19 @@ KEYS=$(xray x25519)
 PRIV=$(awk -F': ' '/^PrivateKey/{print $2}' <<<"$KEYS")
 PUB=$(awk -F': ' '/^Password/{print $2}' <<<"$KEYS")
 
-# Есть v6 — UseIPv4v6: сначала v4 (адрес выхода у сайтов остаётся привычным), при
-# отсутствии A-записи — v6; голые v6-адреса freedom отдаёт как есть. Нет v6 — только
-# v4, а голый v6 сразу в blackhole: клиент получает быстрый отказ и откатывается на
-# v4, вместо того чтобы ждать таймаута.
+if [[ $TRANSPORT == xhttp ]]; then
+  XPATH=/$(openssl rand -hex 5)
+  CLIENT_JSON="\"id\": \"${UUID}\", \"email\": \"entry-relay\""
+  STREAM_NETWORK="xhttp"
+  XHTTP_BLOCK=$',\n      "xhttpSettings": { "host": "'"${DOMAIN}"'", "path": "'"${XPATH}"'", "mode": "auto" }'
+  LINK="vless://${UUID}@${DOMAIN}:443?encryption=none&security=reality&sni=${DOMAIN}&fp=firefox&pbk=${PUB}&sid=${SID}&type=xhttp&host=${DOMAIN}&path=%2F${XPATH#/}&mode=auto#exit-relay"
+else
+  CLIENT_JSON="\"id\": \"${UUID}\", \"email\": \"entry-relay\", \"flow\": \"xtls-rprx-vision\""
+  STREAM_NETWORK="raw"
+  XHTTP_BLOCK=""
+  LINK="vless://${UUID}@${DOMAIN}:443?type=tcp&security=reality&sni=${DOMAIN}&fp=firefox&pbk=${PUB}&sid=${SID}&flow=xtls-rprx-vision#exit-relay"
+fi
+
 if [[ $HAS_V6 == 1 ]]; then
   DIRECT_STRATEGY=UseIPv4v6; V6_RULE=""
 else
@@ -151,18 +167,18 @@ cat > /usr/local/etc/xray/config.json <<EOF
     "port": 443,
     "protocol": "vless",
     "settings": {
-      "clients": [{ "id": "${UUID}", "email": "entry-relay", "flow": "xtls-rprx-vision" }],
+      "clients": [{ ${CLIENT_JSON} }],
       "decryption": "none"
     },
     "streamSettings": {
-      "network": "raw",
+      "network": "${STREAM_NETWORK}",
       "security": "reality",
       "realitySettings": {
         "target": "127.0.0.1:8443",
         "serverNames": ["${DOMAIN}"],
         "privateKey": "${PRIV}",
         "shortIds": ["${SID}"]
-      }
+      }${XHTTP_BLOCK}
     },
     "sniffing": { "enabled": true, "destOverride": ["http", "tls", "quic"], "routeOnly": true }
   }],
@@ -180,7 +196,6 @@ cat > /usr/local/etc/xray/config.json <<EOF
 }
 EOF
 
-# systemd сам пишет Started/Stopped и предупреждение про nobody — глушим
 mkdir -p /etc/systemd/system/xray.service.d
 printf '[Service]\nStandardOutput=null\nStandardError=null\nLogLevelMax=err\n' > /etc/systemd/system/xray.service.d/nolog.conf
 rm -rf /var/log/xray
@@ -189,16 +204,12 @@ systemctl daemon-reload
 systemctl enable xray
 systemctl restart xray
 
-# --- система ---
 step "Настройка SSH и защиты"
-# SSH: drop-in с 00-, т.к. в sshd побеждает первое значение, а 50-cloud-init.conf
-# включает пароль. Port накапливается — из основного конфига его убираем.
 SSH_PORT=$(shuf -i 20000-39999 -n 1)
 sed -i '/^\s*#\?\s*Port\s/d' /etc/ssh/sshd_config
 printf 'Port %s\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nPermitRootLogin prohibit-password\n' \
   "$SSH_PORT" > /etc/ssh/sshd_config.d/00-hardening.conf
 mkdir -p /run/sshd && sshd -t
-# Ubuntu 24.04: ssh.socket держит порт 22 и игнорирует Port
 systemctl disable --now ssh.socket 2>/dev/null || true
 systemctl enable ssh 2>/dev/null || true
 systemctl restart ssh
@@ -206,15 +217,12 @@ systemctl restart ssh
 printf '[sshd]\nenabled = true\nport = %s\nbackend = systemd\n' "$SSH_PORT" > /etc/fail2ban/jail.d/sshd.conf
 systemctl restart fail2ban
 
-sed -i 's/^IPV6=.*/IPV6=yes/' /etc/default/ufw   # иначе ufw не открывает порты по v6
+sed -i 's/^IPV6=.*/IPV6=yes/' /etc/default/ufw
 ufw --force reset >/dev/null
 ufw default deny incoming
 ufw allow "$SSH_PORT/tcp"
 ufw allow 80/tcp
 ufw allow 443/tcp
-# Вход (exit-port.sh) ходит сюда на случайный порт 40000-49999 — ТСПУ режет то 443, то
-# 80 между нодами. NAT до filter, поэтому UFW видит уже 443 и диапазон открывать не надо.
-# Ставится после reset: он возвращает before*.rules к заводским.
 for f in /etc/ufw/before.rules /etc/ufw/before6.rules; do
   printf '# exit-port range: 40000-49999 -> 443\n*nat\n:PREROUTING ACCEPT [0:0]\n-A PREROUTING -p tcp --dport 40000:49999 -j REDIRECT --to-ports 443\nCOMMIT\n\n' \
     | cat - "$f" > "$f.new" && mv "$f.new" "$f"
@@ -224,7 +232,8 @@ ufw --force enable
 finish_step "готово"
 exec 1>&3 2>&4
 echo
-echo "SSH порт: $SSH_PORT"
-echo "IPv6:     $V6_STATUS"
+echo "SSH порт:  $SSH_PORT"
+echo "IPv6:      $V6_STATUS"
+echo "Транспорт: $TRANSPORT"
 echo ""
-echo "vless://${UUID}@${DOMAIN}:443?type=tcp&security=reality&sni=${DOMAIN}&fp=firefox&pbk=${PUB}&sid=${SID}&flow=xtls-rprx-vision#exit-relay"
+echo "$LINK"
