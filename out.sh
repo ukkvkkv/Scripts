@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-XRAY_VERSION=v26.3.27
+XRAY_VERSION=v26.12.31
 ACME_DIR=/var/www/letsencrypt
 SITE=/etc/nginx/sites-available/site.conf
 
@@ -9,18 +9,18 @@ SITE=/etc/nginx/sites-available/site.conf
 [[ -n ${DOMAIN:-} ]] || read -rp "Домен: " DOMAIN
 
 if [[ -z ${TRANSPORT:-} ]]; then
-  echo "1) xtls-rprx-vision"
-  echo "2) xhttp"
+  echo "1) xhttp"
+  echo "2) xtls-rprx-vision"
   read -rp "Транспорт [1]: " TRANSPORT_CHOICE
   case "$TRANSPORT_CHOICE" in
-    ""|1|vision|xtls-rprx-vision) TRANSPORT=vision ;;
-    2|xhttp) TRANSPORT=xhttp ;;
+    ""|1|xhttp) TRANSPORT=xhttp ;;
+    2|vision|xtls-rprx-vision) TRANSPORT=vision ;;
     *) echo "Неизвестный транспорт: $TRANSPORT_CHOICE"; exit 1 ;;
   esac
 else
   case "$TRANSPORT" in
-    vision|xtls-rprx-vision) TRANSPORT=vision ;;
     xhttp) ;;
+    vision|xtls-rprx-vision) TRANSPORT=vision ;;
     *) echo "Неизвестный транспорт: $TRANSPORT"; exit 1 ;;
   esac
 fi
@@ -70,8 +70,9 @@ trap 'exit 143' TERM
 exec >>"$INSTALL_LOG" 2>&1
 
 step "Установка пакетов"
-apt-get update
-DEBIAN_FRONTEND=noninteractive apt-get install -y curl openssl certbot nginx fail2ban python3-systemd ufw
+apt-get -o DPkg::Lock::Timeout=120 update
+DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=120 install -y curl openssl certbot nginx fail2ban python3-systemd ufw systemd-timesyncd
+systemctl enable --now systemd-timesyncd 2>/dev/null || true
 sed -i -e 's#^\s*access_log .*#access_log off;#' -e 's#^\s*error_log .*#error_log /dev/null crit;#' /etc/nginx/nginx.conf
 
 step "Проверка сети"
@@ -97,6 +98,17 @@ V6_LISTEN=""; [[ $HAS_V6 == 1 ]] && V6_LISTEN=$'\n    listen [::]:80;'
 
 step "Настройка nginx и TLS"
 rm -f /etc/nginx/sites-enabled/default
+for conf in /etc/nginx/sites-enabled/*; do
+  [[ -f "$conf" ]] || continue
+  [[ "$(basename "$conf")" == "site.conf" ]] && continue
+  if grep -qE 'listen\s+(\[::\]:)?443\b' "$conf"; then
+    target_conf=$(readlink -f "$conf")
+    sed -i -E \
+      -e '/^\s*listen\s+\[::\]:443\b/d' \
+      -e 's/^(\s*)listen\s+443\s+ssl(\s+http2)?\s*;/\1listen 127.0.0.1:8443 ssl;/' \
+      "$target_conf"
+  fi
+done
 mkdir -p "$ACME_DIR"
 cat > "$SITE" <<EOF
 server {
@@ -107,7 +119,7 @@ server {
 }
 EOF
 ln -sf "$SITE" /etc/nginx/sites-enabled/site.conf
-systemctl restart nginx
+nginx -t && systemctl restart nginx
 certbot certonly --webroot -w "$ACME_DIR" -d "$DOMAIN" --agree-tos --non-interactive --keep-until-expiring --register-unsafely-without-email
 mkdir -p /etc/letsencrypt/renewal-hooks/deploy
 printf '#!/bin/sh\nsystemctl reload nginx\n' > /etc/letsencrypt/renewal-hooks/deploy/reload-nginx.sh
@@ -123,7 +135,8 @@ cat > /var/www/html/index.html <<'EOF'
 EOF
 cat >> "$SITE" <<EOF
 server {
-    listen 127.0.0.1:8443 ssl http2;
+    listen 127.0.0.1:8443 ssl;
+    http2 on;
     server_name ${DOMAIN};
     ssl_certificate     /etc/letsencrypt/live/${DOMAIN}/fullchain.pem;
     ssl_certificate_key /etc/letsencrypt/live/${DOMAIN}/privkey.pem;
@@ -145,13 +158,13 @@ if [[ $TRANSPORT == xhttp ]]; then
   XPATH=/$(openssl rand -hex 5)
   CLIENT_JSON="\"id\": \"${UUID}\", \"email\": \"entry-relay\""
   STREAM_NETWORK="xhttp"
-  XHTTP_BLOCK=$',\n      "xhttpSettings": { "host": "'"${DOMAIN}"'", "path": "'"${XPATH}"'", "mode": "auto" }'
-  LINK="vless://${UUID}@${DOMAIN}:443?encryption=none&security=reality&sni=${DOMAIN}&fp=firefox&pbk=${PUB}&sid=${SID}&type=xhttp&host=${DOMAIN}&path=%2F${XPATH#/}&mode=auto#exit-relay"
+  XHTTP_BLOCK=$',\n      "xhttpSettings": { "host": "'"${DOMAIN}"'", "path": "'"${XPATH}"'", "mode": "auto", "xPaddingBytes": "100-1000" }'
+  LINK="vless://${UUID}@${DOMAIN}:443?encryption=none&security=reality&sni=${DOMAIN}&fp=chrome&pbk=${PUB}&sid=${SID}&type=xhttp&host=${DOMAIN}&path=%2F${XPATH#/}&mode=stream-one#exit-relay"
 else
   CLIENT_JSON="\"id\": \"${UUID}\", \"email\": \"entry-relay\", \"flow\": \"xtls-rprx-vision\""
   STREAM_NETWORK="raw"
   XHTTP_BLOCK=""
-  LINK="vless://${UUID}@${DOMAIN}:443?type=tcp&security=reality&sni=${DOMAIN}&fp=firefox&pbk=${PUB}&sid=${SID}&flow=xtls-rprx-vision#exit-relay"
+  LINK="vless://${UUID}@${DOMAIN}:443?encryption=none&type=tcp&security=reality&sni=${DOMAIN}&fp=chrome&pbk=${PUB}&sid=${SID}&flow=xtls-rprx-vision#exit-relay"
 fi
 
 if [[ $HAS_V6 == 1 ]]; then
@@ -177,7 +190,8 @@ cat > /usr/local/etc/xray/config.json <<EOF
         "target": "127.0.0.1:8443",
         "serverNames": ["${DOMAIN}"],
         "privateKey": "${PRIV}",
-        "shortIds": ["${SID}"]
+        "shortIds": ["${SID}"],
+        "maxTimeDiff": 60000
       }${XHTTP_BLOCK}
     },
     "sniffing": { "enabled": true, "destOverride": ["http", "tls", "quic"], "routeOnly": true }
@@ -205,29 +219,28 @@ systemctl enable xray
 systemctl restart xray
 
 step "Настройка SSH и защиты"
-SSH_PORT=$(shuf -i 20000-39999 -n 1)
+SSH_PORT=${SSH_PORT:-$(shuf -i 20000-39999 -n 1)}
 sed -i '/^\s*#\?\s*Port\s/d' /etc/ssh/sshd_config
-printf 'Port %s\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nPermitRootLogin prohibit-password\n' \
+printf 'Port %s\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nPermitRootLogin prohibit-password\nMaxAuthTries 3\n' \
   "$SSH_PORT" > /etc/ssh/sshd_config.d/00-hardening.conf
 mkdir -p /run/sshd && sshd -t
 systemctl disable --now ssh.socket 2>/dev/null || true
 systemctl enable ssh 2>/dev/null || true
 systemctl restart ssh
 
-printf '[sshd]\nenabled = true\nport = %s\nbackend = systemd\n' "$SSH_PORT" > /etc/fail2ban/jail.d/sshd.conf
-systemctl restart fail2ban
-
 sed -i 's/^IPV6=.*/IPV6=yes/' /etc/default/ufw
 ufw --force reset >/dev/null
 ufw default deny incoming
+ufw default allow outgoing
 ufw allow "$SSH_PORT/tcp"
 ufw allow 80/tcp
 ufw allow 443/tcp
-for f in /etc/ufw/before.rules /etc/ufw/before6.rules; do
-  printf '# exit-port range: 40000-49999 -> 443\n*nat\n:PREROUTING ACCEPT [0:0]\n-A PREROUTING -p tcp --dport 40000:49999 -j REDIRECT --to-ports 443\nCOMMIT\n\n' \
-    | cat - "$f" > "$f.new" && mv "$f.new" "$f"
-done
 ufw --force enable
+
+printf '[sshd]\nenabled = true\nport = %s\nbackend = systemd\nmaxretry = 3\nfindtime = 10m\nbantime = 1h\nbanaction = ufw\n' \
+  "$SSH_PORT" > /etc/fail2ban/jail.d/sshd.conf
+systemctl enable --now fail2ban
+systemctl restart fail2ban
 
 finish_step "готово"
 exec 1>&3 2>&4

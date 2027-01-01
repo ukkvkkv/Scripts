@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
-# Вход цепочки: клиент → XHTTP/REALITY → entry → raw/REALITY+Vision → exit → интернет.
 set -Eeuo pipefail
 
-XRAY_VERSION=v26.3.27
+XRAY_VERSION=v26.12.31
 SUB_TOKEN=4ab0b523673328390d57976dc5e76729
 SUB_DIR=/var/www/sub
 ACME_DIR=/var/www/letsencrypt
@@ -57,19 +56,15 @@ trap 'exit 143' TERM
 exec >>"$INSTALL_LOG" 2>&1
 
 step "Установка пакетов"
-apt-get update
-DEBIAN_FRONTEND=noninteractive apt-get install -y curl openssl certbot nginx fail2ban python3-systemd ufw jq netcat-openbsd cron
+apt-get -o DPkg::Lock::Timeout=120 update
+DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=120 install -y curl openssl certbot nginx fail2ban python3-systemd ufw systemd-timesyncd
+systemctl enable --now systemd-timesyncd 2>/dev/null || true
 sed -i -e 's#^\s*access_log .*#access_log off;#' -e 's#^\s*error_log .*#error_log /dev/null crit;#' /etc/nginx/nginx.conf
 
-# --- IPv6 ---
 step "Проверка сети"
-# Включаем до проверки: disable_ipv6=1 от прошлой установки прячет адрес.
 printf '%s\n' net.ipv6.conf.all.disable_ipv6=0 net.ipv6.conf.default.disable_ipv6=0 \
   net.core.default_qdisc=fq net.ipv4.tcp_congestion_control=bbr > /etc/sysctl.d/99-tunnel.conf
 sysctl --system >/dev/null
-# Рабочий v6 = глобальный адрес + дефолтный маршрут + реальный выход наружу. Одного
-# маршрута мало: без связности direct ушёл бы в v6 и умер. Пара попыток — SLAAC
-# после включения v6 приходит не сразу.
 V6_ADDR=""
 for _ in 1 2 3 4 5; do
   if ip -6 addr show scope global | grep inet6 >/dev/null && ip -6 route show default | grep . >/dev/null; then
@@ -81,7 +76,6 @@ HAS_V6=0; [[ -n "$V6_ADDR" ]] && HAS_V6=1
 if [[ $HAS_V6 == 1 ]]; then V6_STATUS="есть, $V6_ADDR"
 elif ip -6 addr show scope global | grep inet6 >/dev/null; then V6_STATUS="адрес есть, но наружу не ходит — считаю, что нет"
 else V6_STATUS="нет"; fi
-# Let's Encrypt предпочитает AAAA: при AAAA-записи на ноде без v6 certbot не пройдёт
 if [[ $HAS_V6 == 0 ]] && python3 -c 'import socket,sys; socket.getaddrinfo(sys.argv[1], 80, socket.AF_INET6)' "$DOMAIN" 2>/dev/null; then
   finish_step "сбой"
   echo "У $DOMAIN есть AAAA-запись, а у ноды нет IPv6 — удали AAAA или почини v6." >&4; exit 1
@@ -89,16 +83,32 @@ fi
 V6_LISTEN=""; [[ $HAS_V6 == 1 ]] && V6_LISTEN=$'\n    listen [::]:80;'
 
 eval "$(python3 -c '
-import sys
-from urllib.parse import urlparse, parse_qs
-u = urlparse(sys.argv[1]); q = {k: v[0] for k, v in parse_qs(u.query).items()}
-import shlex
+import sys, shlex
+from urllib.parse import urlparse, parse_qs, unquote
+u = urlparse(sys.argv[1])
+q = {k: v[0] for k, v in parse_qs(u.query).items()}
 assert u.scheme == "vless" and u.username and u.hostname and q.get("security") == "reality", "bad link"
-v = dict(EXIT_UUID=u.username, EXIT_HOST=u.hostname, EXIT_PORT=u.port or 443, EXIT_SNI=q["sni"], EXIT_PBK=q["pbk"], EXIT_SID=q.get("sid", ""))
+net = q.get("type", "tcp")
+if net == "tcp":
+    net = "raw"
+v = dict(
+    EXIT_UUID=u.username,
+    EXIT_HOST=u.hostname,
+    EXIT_PORT=u.port or 443,
+    EXIT_SNI=q["sni"],
+    EXIT_PBK=q["pbk"],
+    EXIT_SID=q.get("sid", ""),
+    EXIT_FP=q.get("fp", "chrome"),
+    EXIT_NET=net,
+    EXIT_FLOW=q.get("flow", ""),
+    EXIT_ENC=q.get("encryption", "none"),
+    EXIT_XHOST=q.get("host", q["sni"]),
+    EXIT_XPATH=unquote(q.get("path", "/")),
+    EXIT_XMODE=q.get("mode", "stream-one"),
+)
 print(" ".join("%s=%s" % (k, shlex.quote(str(x))) for k, x in v.items()))
 ' "$EXIT_LINK")"
 
-# --- сертификат (webroot: nginx при продлении не гасится) ---
 step "Настройка nginx и TLS"
 rm -f /etc/nginx/sites-enabled/default
 mkdir -p "$ACME_DIR"
@@ -111,16 +121,16 @@ server {
 }
 EOF
 ln -sf "$SITE" /etc/nginx/sites-enabled/site.conf
-systemctl restart nginx
+nginx -t && systemctl restart nginx
 certbot certonly --webroot -w "$ACME_DIR" -d "$DOMAIN" --agree-tos --non-interactive --keep-until-expiring --register-unsafely-without-email
 mkdir -p /etc/letsencrypt/renewal-hooks/deploy
 printf '#!/bin/sh\nsystemctl reload nginx\n' > /etc/letsencrypt/renewal-hooks/deploy/reload-nginx.sh
 chmod +x /etc/letsencrypt/renewal-hooks/deploy/reload-nginx.sh
 
-# target REALITY (свой домен, только loopback) + подписка
 cat >> "$SITE" <<EOF
 server {
-    listen 127.0.0.1:8443 ssl http2;
+    listen 127.0.0.1:8443 ssl;
+    http2 on;
     server_name ${DOMAIN};
     ssl_certificate     /etc/letsencrypt/live/${DOMAIN}/fullchain.pem;
     ssl_certificate_key /etc/letsencrypt/live/${DOMAIN}/privkey.pem;
@@ -135,7 +145,6 @@ server {
 EOF
 nginx -t && systemctl reload nginx
 
-# --- Xray ---
 step "Установка и настройка Xray"
 bash -c "$(curl -fsSL https://github.com/XTLS/Xray-install/raw/main/install-release.sh)" @ install --version "$XRAY_VERSION"
 UUID=$(xray uuid)
@@ -145,16 +154,15 @@ KEYS=$(xray x25519)
 PRIV=$(awk -F': ' '/^PrivateKey/{print $2}' <<<"$KEYS")
 PUB=$(awk -F': ' '/^Password/{print $2}' <<<"$KEYS")
 
-# Российское — напрямую отсюда, остальное — на exit. sniffing даёт geosite домен,
-# IPIfNonMatch даёт geoip IP домена (vk.com не .ru, но IP российский).
-#
-# IPv6. Если v6 у ноды нет, российские v6-адреса нельзя пускать в direct — уйдут
-# в никуда, поэтому весь v6 заворачивается на exit правилом ::/0. Чтобы это
-# правило не утащило туда же российские домены (у ya.ru и vk.com есть AAAA),
-# queryStrategy держит резолвинг для маршрутизации на v4 — тогда ::/0 совпадает
-# только с голыми v6-адресами от клиента. Есть v6 — правило не нужно, geoip:ru
-# покрывает и v6-диапазоны, direct ходит обеими семьями (так на Beget с 23.09.2026),
-# а зарубежный v6 уходит на exit, который без своего v6 его сразу отбивает.
+if [[ $EXIT_NET == xhttp ]]; then
+  EXIT_FLOW_JSON=""
+  EXIT_XHTTP_BLOCK=$',\n        "xhttpSettings": { "host": "'"${EXIT_XHOST}"'", "path": "'"${EXIT_XPATH}"'", "mode": "'"${EXIT_XMODE}"'", "extra": { "xPaddingBytes": "100-1000", "xmux": { "maxConcurrency": "4-8", "maxConnections": 0, "hMaxRequestTimes": "400-800", "hMaxReusableSecs": "1200-2400" } } }'
+else
+  EXIT_FLOW_VALUE=${EXIT_FLOW:-xtls-rprx-vision}
+  EXIT_FLOW_JSON=", \"flow\": \"${EXIT_FLOW_VALUE}\""
+  EXIT_XHTTP_BLOCK=""
+fi
+
 if [[ $HAS_V6 == 1 ]]; then
   DIRECT_STRATEGY=UseIPv4v6; QUERY_STRATEGY=UseIP; V6_RULE=""
 else
@@ -176,9 +184,10 @@ cat > /usr/local/etc/xray/config.json <<EOF
         "target": "127.0.0.1:8443",
         "serverNames": ["${DOMAIN}"],
         "privateKey": "${PRIV}",
-        "shortIds": ["${SID}"]
+        "shortIds": ["${SID}"],
+        "maxTimeDiff": 60000
       },
-      "xhttpSettings": { "host": "${DOMAIN}", "path": "${XPATH}", "mode": "auto" }
+      "xhttpSettings": { "host": "${DOMAIN}", "path": "${XPATH}", "mode": "auto", "xPaddingBytes": "100-1000" }
     },
     "sniffing": { "enabled": true, "destOverride": ["http", "tls", "quic"] }
   }],
@@ -186,13 +195,12 @@ cat > /usr/local/etc/xray/config.json <<EOF
     {
       "tag": "to-exit",
       "protocol": "vless",
-      "settings": { "vnext": [{ "address": "${EXIT_HOST}", "port": ${EXIT_PORT},
-        "users": [{ "id": "${EXIT_UUID}", "encryption": "none", "flow": "xtls-rprx-vision" }] }] },
+      "settings": { "address": "${EXIT_HOST}", "port": ${EXIT_PORT}, "id": "${EXIT_UUID}", "encryption": "${EXIT_ENC}"${EXIT_FLOW_JSON} },
       "streamSettings": {
-        "network": "raw",
+        "network": "${EXIT_NET}",
         "security": "reality",
-        "realitySettings": { "serverName": "${EXIT_SNI}", "fingerprint": "firefox",
-          "publicKey": "${EXIT_PBK}", "shortId": "${EXIT_SID}" }
+        "realitySettings": { "serverName": "${EXIT_SNI}", "fingerprint": "${EXIT_FP}",
+          "publicKey": "${EXIT_PBK}", "shortId": "${EXIT_SID}" }${EXIT_XHTTP_BLOCK}
       }
     },
     { "tag": "direct", "protocol": "freedom", "settings": { "domainStrategy": "${DIRECT_STRATEGY}" } },
@@ -210,7 +218,6 @@ cat > /usr/local/etc/xray/config.json <<EOF
 }
 EOF
 
-# systemd сам пишет Started/Stopped и предупреждение про nobody — глушим
 mkdir -p /etc/systemd/system/xray.service.d
 printf '[Service]\nStandardOutput=null\nStandardError=null\nLogLevelMax=err\n' > /etc/systemd/system/xray.service.d/nolog.conf
 rm -rf /var/log/xray
@@ -219,91 +226,41 @@ systemctl daemon-reload
 systemctl enable xray
 systemctl restart xray
 
-# Порт до exit: случайный из 40000-49999 (exit.sh принимает весь диапазон), сторож раз
-# в 5 мин меняет его, если перестал отвечать, и раз в 6 ч — на всякий случай.
-step "Настройка exit и подписки"
-cat > /usr/local/bin/exit-port.sh <<'EXIT_PORT_EOF'
-#!/bin/sh
-# Порт to-exit (Beget → Варшава). Варшава принимает 40000-49999 (NAT → 443).
-# exit-port.sh        — сменить порт, только если текущий не отвечает (cron каждые 5 мин)
-# exit-port.sh rotate — сменить порт в любом случае (cron каждые 6 ч)
-# Неотвечавшие порты копятся в $DEAD («порт дата») и больше не выбираются.
-CFG=/usr/local/etc/xray/config.json
-HOST=$(jq -r '.outbounds[]|select(.tag=="to-exit").settings.vnext[0].address' "$CFG")
-DEAD=/var/lib/exit-port/dead
-NEW=/usr/local/etc/xray/to-exit.new.json  # xray -test берёт формат по расширению
-exec 9>/run/exit-port.lock; flock -n 9 || exit 0
-log() { logger -t exit-port "$*"; echo "$*"; }
-alive() { nc -z -w5 "$HOST" "$1" 2>/dev/null; }
-mkdir -p "${DEAD%/*}"; touch "$DEAD"
-bad=""
-
-cur=$(jq '.outbounds[]|select(.tag=="to-exit").settings.vnext[0].port' "$CFG")
-if [ "$1" != rotate ]; then
-  # два промаха подряд, чтобы не дёргаться от разовой потери
-  alive "$cur" && exit 0; sleep 10; alive "$cur" && exit 0
-  log "port $cur не отвечает"; bad="$cur"
-fi
-
-for i in $(seq 20); do
-  p=$(shuf -i 40000-49999 -n 1)
-  [ "$p" = "$cur" ] && continue
-  grep -q "^$p " "$DEAD" && continue
-  alive "$p" || { bad="$bad $p"; continue; }
-  # в мёртвые пишем только когда нашёлся живой порт — иначе это лежит сама Варшава
-  for b in $bad; do echo "$b $(date +%F)" >> "$DEAD"; done
-  jq --argjson p "$p" '(.outbounds[]|select(.tag=="to-exit").settings.vnext[0].port)=$p' "$CFG" > "$NEW" &&
-    xray run -test -config "$NEW" >/dev/null && chown --reference="$CFG" "$NEW" && chmod --reference="$CFG" "$NEW" && mv "$NEW" "$CFG" && systemctl restart xray &&
-    { log "port $cur -> $p${1:+ ($1)}${bad:+, в мёртвые:$bad}"; exit 0; }
-  rm -f "$NEW"; log "не удалось записать конфиг"; exit 1
-done
-log "ни один порт не ответил, оставляю $cur"; exit 1
-EXIT_PORT_EOF
-chmod 755 /usr/local/bin/exit-port.sh
-rm -f /var/lib/exit-port/dead   # список мёртвых портов от старого выхода не годится
-printf '*/5 * * * * root /usr/local/bin/exit-port.sh >/dev/null\n0 */6 * * * root /usr/local/bin/exit-port.sh rotate >/dev/null\n' > /etc/cron.d/exit-port
-EXIT_PORT_WARNING=""
-/usr/local/bin/exit-port.sh rotate || EXIT_PORT_WARNING="ВНИМАНИЕ: exit не ответил ни на одном порту 40000-49999 — to-exit остался на ${EXIT_PORT}"
-
-# В ссылке IP, а не домен: клиенту не нужен DNS (и не мешает закешированный старый адрес)
+step "Создание подписки"
 IP=$(curl -4fsS https://api.ipify.org)
-LINK="vless://${UUID}@${IP}:443?encryption=none&security=reality&sni=${DOMAIN}&fp=firefox&pbk=${PUB}&sid=${SID}&type=xhttp&host=${DOMAIN}&path=%2F${XPATH#/}&mode=auto#vless"
+LINK="vless://${UUID}@${IP}:443?encryption=none&security=reality&sni=${DOMAIN}&fp=chrome&pbk=${PUB}&sid=${SID}&type=xhttp&host=${DOMAIN}&path=%2F${XPATH#/}&mode=stream-one#vless"
 mkdir -p "$SUB_DIR"
 printf '%s\n' "$LINK" | base64 -w0 > "$SUB_DIR/$SUB_TOKEN"
-if [[ -n "$EXIT_PORT_WARNING" ]]; then
-  finish_step "с предупреждением"
-  printf '%s\n' "$EXIT_PORT_WARNING" >&4
-fi
 
-# --- система ---
 step "Настройка SSH и защиты"
-# SSH: drop-in с 00-, т.к. в sshd побеждает первое значение, а 50-cloud-init.conf
-# включает пароль. Port накапливается — из основного конфига его убираем.
-SSH_PORT=$(shuf -i 20000-60000 -n 1)
+SSH_PORT=${SSH_PORT:-$(shuf -i 20000-60000 -n 1)}
 sed -i '/^\s*#\?\s*Port\s/d' /etc/ssh/sshd_config
-printf 'Port %s\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nPermitRootLogin prohibit-password\n' \
+printf 'Port %s\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nPermitRootLogin prohibit-password\nMaxAuthTries 3\n' \
   "$SSH_PORT" > /etc/ssh/sshd_config.d/00-hardening.conf
 mkdir -p /run/sshd && sshd -t
-# Ubuntu 24.04: ssh.socket держит порт 22 и игнорирует Port
 systemctl disable --now ssh.socket 2>/dev/null || true
 systemctl enable ssh 2>/dev/null || true
 systemctl restart ssh
 
-printf '[sshd]\nenabled = true\nport = %s\nbackend = systemd\n' "$SSH_PORT" > /etc/fail2ban/jail.d/sshd.conf
-systemctl restart fail2ban
-
-sed -i 's/^IPV6=.*/IPV6=yes/' /etc/default/ufw   # иначе ufw не открывает порты по v6
+sed -i 's/^IPV6=.*/IPV6=yes/' /etc/default/ufw
 ufw --force reset >/dev/null
 ufw default deny incoming
+ufw default allow outgoing
 ufw allow "$SSH_PORT/tcp"
 ufw allow 80/tcp
 ufw allow 443/tcp
 ufw --force enable
+
+printf '[sshd]\nenabled = true\nport = %s\nbackend = systemd\nmaxretry = 3\nfindtime = 10m\nbantime = 1h\nbanaction = ufw\n' \
+  "$SSH_PORT" > /etc/fail2ban/jail.d/sshd.conf
+systemctl enable --now fail2ban
+systemctl restart fail2ban
 
 finish_step "готово"
 exec 1>&3 2>&4
 echo
 echo "SSH порт: $SSH_PORT"
 echo "IPv6:     $V6_STATUS"
+echo "Транспорт до exit: $EXIT_NET"
 echo "Ссылка:   $LINK"
 echo "Подписка: https://${DOMAIN}/${SUB_TOKEN}"
